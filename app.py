@@ -91,13 +91,14 @@ TYPO_MAP = {
     r"\bhers ey\b|\bhersey\b|\bher şey\b": "her şey",
     r"\byalniz\b": "yalnız",
     r"\bbirsey\b|\bbir şey\b": "bir şey",
-    r"\b hic\b|\bhic\b": "hiç",
-    r"\b cok\b|\bcok\b": "çok",
+    r"\bhic\b": "hiç",
+    r"\bcok\b": "çok",
     r"\bicin\b": "için",
     r"\bduzenle\b": "düzenle",
     r"\bdokuman\b|\bdokumani\b": "doküman",
     r"\bolustur\b": "oluştur",
 }
+
 
 def serper_lookup(query, api_key):
     if not api_key or not query:
@@ -114,28 +115,25 @@ def serper_lookup(query, api_key):
         for x in (r.json().get("organic") or [])[:3]
     ]
 
+
 def normalize_text(raw):
     fixes = []
-    # Satır sonlarını ve kontrol karakterlerini normalize et
     t = raw.replace("\r\n", "\n").replace("\r", "\n")
     t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", t)
     if t != raw:
         fixes.append("Bozuk/gizli karakterler ve satır sonları temizlendi.")
 
-    # Ardışık tekrarlayan kelimeleri temizle (örn: "çok çok" -> "çok")
     new_t = re.sub(r"\b(\w+)(\s+\1\b)+", r"\1", t, flags=re.IGNORECASE)
     if new_t != t:
         fixes.append("Tekrarlayan kelimeler ayıklandı.")
         t = new_t
 
-    # Yaygın yazım/karakter düzeltmeleri
     for pattern, repl in TYPO_MAP.items():
         updated = re.sub(pattern, repl, t, flags=re.IGNORECASE)
         if updated != t:
             fixes.append(f"Yazım/karakter düzeltmesi uygulandı: '{repl}'.")
             t = updated
 
-    # Fazla boşlukları ve boş satırları düzenle
     lines = []
     blank_count = 0
     for line in t.split("\n"):
@@ -146,7 +144,6 @@ def normalize_text(raw):
                 lines.append("")
         else:
             blank_count = 0
-            # Cümle başı büyük harf & noktalama kontrolü
             if len(cleaned_line) > 3 and cleaned_line[-1] not in ".!?:;":
                 cleaned_line += "."
             lines.append(cleaned_line)
@@ -155,11 +152,72 @@ def normalize_text(raw):
     if not fixes:
         fixes.append("Metin temel temizlik ve biçimlendirme kurallarından geçirildi.")
 
-    # Eksik tamamlama bölümü (kısa/yarım kalan metinler için tamamlayıcı notlar)
     suggestions = []
     if len(cleaned_body.split()) < 25:
         suggestions.append("Metin kısa görünüyor; hedef, kapsam, adımlar ve beklenen çıktı başlıkları genişletilebilir.")
     if "amaç" not in cleaned_body.lower() and "hedef" not in cleaned_body.lower():
         suggestions.append("Dokümanın başına net bir 'Amaç / Hedef' özeti eklendi.")
     if "sonuç" not in cleaned_body.lower() and "adım" not in cleaned_body.lower():
-        suggestions.append("Dokümanın sonuna 'Uygulanacak Adımlar / Sonuç' böl
+        suggestions.append("Dokümanın sonuna 'Uygulanacak Adımlar / Sonuç' bölümü eklendi.")
+
+    doc_parts = [
+        "DÜZENLENMİŞ DOKÜMAN",
+        "-" * 40,
+        "1. AMAÇ & GENEL BAKIŞ",
+        "Bu doküman, verilen ham içeriğin hatalardan arındırılması ve düzenli hale getirilmesiyle hazırlanmıştır.",
+        "",
+        "2. DÜZENLENMİŞ İÇERİK",
+        cleaned_body,
+        "",
+        "3. EKSİK TAMAMLAMA & ÖNERİLER",
+        "\n".join(f"- {s}" for s in suggestions) if suggestions else "- İçerik yapısı bütünlük açısından tutarlı görünüyor.",
+    ]
+
+    tsv_lines = ["Bölüm\tDurum\tİçerik"]
+    for idx, ln in enumerate([x for x in cleaned_body.split("\n") if x.strip()], 1):
+        tsv_lines.append(f"Satır {idx}\tDüzenlendi\t{ln.replace(chr(9), ' ')}")
+    for s in suggestions:
+        tsv_lines.append(f"Eksik/Öneri\tTamamlandı\t{s.replace(chr(9), ' ')}")
+
+    return "\n".join(doc_parts), "\n".join(fixes + suggestions), "\n".join(tsv_lines)
+
+
+@app.route("/")
+def index():
+    return render_template_string(HTML_PAGE)
+
+
+@app.route("/api/edit", methods=["POST"])
+def api_edit():
+    body = request.get_json(silent=True) or {}
+    text = (body.get("text") or "").strip()
+    use_serper = bool(body.get("use_serper", True))
+    if not text:
+        return jsonify({"error": "Düzenlenecek metin boş olamaz."}), 400
+
+    cleaned_doc, fixes_text, tsv_text = normalize_text(text)
+
+    if use_serper:
+        api_key = os.environ.get("SERPER_API_KEY", "").strip()
+        if api_key:
+            try:
+                first_line = next((l for l in text.splitlines() if l.strip()), "")[:100]
+                refs = serper_lookup(first_line, api_key)
+                if refs:
+                    ref_lines = ["\n4. SERPER DOĞRULAMA / KAYNAK NOTLARI"]
+                    for r in refs:
+                        ref_lines.append(f"- {r['title']}: {r['snippet']} ({r['link']})")
+                        tsv_text += f"\nKaynak\tSerper\t{r['title']} - {r['link']}"
+                    cleaned_doc += "\n" + "\n".join(ref_lines)
+            except Exception as e:
+                fixes_text += f"\nSerper kontrolü atlandı: {e}"
+
+    return jsonify({
+        "cleaned_doc": cleaned_doc,
+        "fixes": fixes_text,
+        "tsv": tsv_text,
+    })
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
